@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AllGather Ring Visualization</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: #0f1729;
+    color: #e0e0e0;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    padding: 20px;
+  }
+
+  h1 {
+    font-size: 24px;
+    font-weight: 600;
+    margin-bottom: 4px;
+    color: #ffffff;
+    letter-spacing: -0.5px;
+  }
+
+  .subtitle {
+    font-size: 14px;
+    color: #8892a4;
+    margin-bottom: 16px;
+  }
+
+  canvas {
+    border-radius: 12px;
+    background: #141e33;
+    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 16px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  button {
+    background: #1e2d4a;
+    color: #c8d0e0;
+    border: 1px solid #2a3f66;
+    border-radius: 8px;
+    padding: 8px 18px;
+    font-size: 14px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    font-family: inherit;
+  }
+
+  button:hover {
+    background: #263d66;
+    border-color: #3a5a8f;
+    color: #ffffff;
+  }
+
+  button:active {
+    transform: scale(0.97);
+  }
+
+  button.primary {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+  }
+
+  button.primary:hover {
+    background: #3b82f6;
+  }
+
+  button:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .step-display {
+    font-size: 14px;
+    color: #8892a4;
+    min-width: 100px;
+    text-align: center;
+  }
+
+  .speed-control {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: #8892a4;
+  }
+
+  .speed-control input[type="range"] {
+    width: 80px;
+    accent-color: #2563eb;
+  }
+
+  .legend {
+    display: flex;
+    gap: 12px;
+    margin-top: 12px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: #8892a4;
+  }
+
+  .legend-swatch {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+  }
+
+  .info-text {
+    margin-top: 12px;
+    font-size: 13px;
+    color: #6b7a94;
+    text-align: center;
+    max-width: 700px;
+    line-height: 1.5;
+  }
+</style>
+</head>
+<body>
+
+<h1>AllGather on a Ring Topology</h1>
+<p class="subtitle">8 TPUs &middot; Bidirectional Ring &middot; Each TPU starts with 1/8 of the data</p>
+
+<canvas id="canvas" width="900" height="640"></canvas>
+
+<div class="controls">
+  <button id="btnReset">Reset</button>
+  <button id="btnStep">Step</button>
+  <button id="btnPlay" class="primary">Play</button>
+  <span class="step-display" id="stepDisplay">Step 0 / 4</span>
+  <div class="speed-control">
+    <label for="speed">Speed:</label>
+    <input type="range" id="speed" min="1" max="5" value="3">
+  </div>
+</div>
+
+<div class="legend" id="legend"></div>
+
+<p class="info-text">
+  In AllGather, every TPU starts with one shard (1/8 of the data) and ends with a full copy.
+  On a bidirectional ring, each TPU simultaneously forwards data clockwise and counter-clockwise.
+  This completes in <strong>N/2 = 4 steps</strong> for 8 TPUs.
+</p>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+// ── Constants ───────────────────────────────────────────
+const N = 8;
+const TOTAL_STEPS = N / 2; // 4 steps for bidirectional ring
+const CX = canvas.width / 2;
+const CY = canvas.height / 2 - 10;
+const RING_R = 220;
+const TPU_W = 100;
+const TPU_H = 72;
+const SHARD_SIZE = 16;
+const SHARD_GAP = 4;
+
+const SHARD_COLORS = [
+  '#ef4444', // 0 red
+  '#22c55e', // 1 green
+  '#3b82f6', // 2 blue
+  '#f97316', // 3 orange
+  '#a855f7', // 4 purple
+  '#06b6d4', // 5 cyan
+  '#ec4899', // 6 pink
+  '#eab308', // 7 yellow
+];
+
+const SHARD_LABELS = [
+  'Shard 0', 'Shard 1', 'Shard 2', 'Shard 3',
+  'Shard 4', 'Shard 5', 'Shard 6', 'Shard 7',
+];
+
+// ── TPU positions (arranged in a circle, starting from top, clockwise) ──
+const tpuPos = [];
+for (let i = 0; i < N; i++) {
+  const angle = (i * 2 * Math.PI / N) - Math.PI / 2;
+  tpuPos.push({
+    x: CX + RING_R * Math.cos(angle),
+    y: CY + RING_R * Math.sin(angle),
+    angle: angle,
+  });
+}
+
+// ── State ───────────────────────────────────────────────
+let tpuShards; // Array of Sets
+let currentStep;
+let animPhase; // 'idle' | 'animating' | 'done'
+let animProgress; // 0..1 during animation
+let isPlaying;
+let transfers; // current step transfers
+
+function resetState() {
+  tpuShards = Array.from({ length: N }, (_, i) => new Set([i]));
+  currentStep = 0;
+  animPhase = 'idle';
+  animProgress = 0;
+  isPlaying = false;
+  transfers = [];
+  updateUI();
+}
+
+// ── Transfer computation ────────────────────────────────
+// At step s (1-indexed), TPU i:
+//   CW:  sends shard (i - (s-1)) mod N  to TPU (i+1) mod N
+//   CCW: sends shard (i + (s-1)) mod N  to TPU (i-1) mod N
+function computeTransfers(step) {
+  const t = [];
+  for (let i = 0; i < N; i++) {
+    const cwShard = ((i - (step - 1)) % N + N) % N;
+    t.push({ from: i, to: (i + 1) % N, shard: cwShard, dir: 'cw' });
+
+    const ccwShard = ((i + (step - 1)) % N + N) % N;
+    t.push({ from: i, to: ((i - 1) + N) % N, shard: ccwShard, dir: 'ccw' });
+  }
+  return t;
+}
+
+function applyTransfers(transferList) {
+  for (const t of transferList) {
+    tpuShards[t.to].add(t.shard);
+  }
+}
+
+// ── Drawing helpers ─────────────────────────────────────
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+// Offset a point perpendicular to the line from->to for parallel CW/CCW paths
+function offsetPoint(fromX, fromY, toX, toY, offset) {
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  const len = Math.sqrt(dx * dx + dy * dy);
+  const nx = -dy / len; // perpendicular
+  const ny = dx / len;
+  return { nx: nx * offset, ny: ny * offset };
+}
+
+// ── Draw functions ──────────────────────────────────────
+function drawLinks() {
+  for (let i = 0; i < N; i++) {
+    const j = (i + 1) % N;
+    const from = tpuPos[i];
+    const to = tpuPos[j];
+
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.strokeStyle = 'rgba(100, 130, 180, 0.2)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Draw small direction arrows at midpoint
+    const mx = (from.x + to.x) / 2;
+    const my = (from.y + to.y) / 2;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    const ux = dx / len;
+    const uy = dy / len;
+    const perpX = -uy;
+    const perpY = ux;
+    const arrowSize = 5;
+    const arrowOff = 6;
+
+    // CW arrow (offset one side)
+    ctx.beginPath();
+    const a1x = mx + perpX * arrowOff;
+    const a1y = my + perpY * arrowOff;
+    ctx.moveTo(a1x - ux * arrowSize + perpX * arrowSize * 0.4, a1y - uy * arrowSize + perpY * arrowSize * 0.4);
+    ctx.lineTo(a1x + ux * arrowSize, a1y + uy * arrowSize);
+    ctx.lineTo(a1x - ux * arrowSize - perpX * arrowSize * 0.4, a1y - uy * arrowSize - perpY * arrowSize * 0.4);
+    ctx.fillStyle = 'rgba(100, 130, 180, 0.25)';
+    ctx.fill();
+
+    // CCW arrow (offset other side)
+    ctx.beginPath();
+    const a2x = mx - perpX * arrowOff;
+    const a2y = my - perpY * arrowOff;
+    ctx.moveTo(a2x + ux * arrowSize + perpX * arrowSize * 0.4, a2y + uy * arrowSize + perpY * arrowSize * 0.4);
+    ctx.lineTo(a2x - ux * arrowSize, a2y - uy * arrowSize);
+    ctx.moveTo(a2x + ux * arrowSize - perpX * arrowSize * 0.4, a2y + uy * arrowSize - perpY * arrowSize * 0.4);
+    ctx.lineTo(a2x - ux * arrowSize, a2y - uy * arrowSize);
+    ctx.strokeStyle = 'rgba(100, 130, 180, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+function drawTPU(index) {
+  const pos = tpuPos[index];
+  const x = pos.x - TPU_W / 2;
+  const y = pos.y - TPU_H / 2;
+
+  // Background
+  roundRect(x, y, TPU_W, TPU_H, 10);
+  ctx.fillStyle = '#1a2744';
+  ctx.fill();
+  ctx.strokeStyle = '#2a4070';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Label
+  ctx.fillStyle = '#a0b0cc';
+  ctx.font = '12px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`TPU ${index}`, pos.x, y + 8);
+
+  // Shard grid (2 rows x 4 cols)
+  const gridW = 4 * SHARD_SIZE + 3 * SHARD_GAP;
+  const gridH = 2 * SHARD_SIZE + SHARD_GAP;
+  const gridX = pos.x - gridW / 2;
+  const gridY = y + 26;
+
+  for (let s = 0; s < N; s++) {
+    const col = s % 4;
+    const row = Math.floor(s / 4);
+    const sx = gridX + col * (SHARD_SIZE + SHARD_GAP);
+    const sy = gridY + row * (SHARD_SIZE + SHARD_GAP);
+
+    roundRect(sx, sy, SHARD_SIZE, SHARD_SIZE, 3);
+    if (tpuShards[index].has(s)) {
+      ctx.fillStyle = SHARD_COLORS[s];
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#0f1a2e';
+      ctx.fill();
+      ctx.strokeStyle = '#1e2e4a';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+}
+
+function drawPackets() {
+  if (animPhase !== 'animating' || transfers.length === 0) return;
+
+  const t = easeInOut(animProgress);
+
+  for (const tr of transfers) {
+    const from = tpuPos[tr.from];
+    const to = tpuPos[tr.to];
+
+    // Offset CW and CCW packets to opposite sides of the link
+    const off = offsetPoint(from.x, from.y, to.x, to.y, tr.dir === 'cw' ? 8 : -8);
+
+    const px = lerp(from.x + off.nx, to.x + off.nx, t);
+    const py = lerp(from.y + off.ny, to.y + off.ny, t);
+
+    // Glow
+    const gradient = ctx.createRadialGradient(px, py, 0, px, py, 16);
+    gradient.addColorStop(0, SHARD_COLORS[tr.shard] + '60');
+    gradient.addColorStop(1, SHARD_COLORS[tr.shard] + '00');
+    ctx.beginPath();
+    ctx.arc(px, py, 16, 0, Math.PI * 2);
+    ctx.fillStyle = gradient;
+    ctx.fill();
+
+    // Packet dot
+    ctx.beginPath();
+    ctx.arc(px, py, 6, 0, Math.PI * 2);
+    ctx.fillStyle = SHARD_COLORS[tr.shard];
+    ctx.fill();
+
+    // White highlight
+    ctx.beginPath();
+    ctx.arc(px - 1.5, py - 1.5, 2, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+    ctx.fill();
+
+    // Shard label on packet
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 8px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tr.shard, px, py);
+  }
+}
+
+function drawStepInfo() {
+  ctx.fillStyle = '#4a6490';
+  ctx.font = '13px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+
+  let msg = '';
+  if (currentStep === 0 && animPhase === 'idle') {
+    msg = 'Initial state: each TPU holds one shard.';
+  } else if (animPhase === 'animating') {
+    const cwDesc = `each TPU forwards data clockwise and counter-clockwise`;
+    msg = `Step ${currentStep}: ${cwDesc}`;
+  } else if (currentStep >= TOTAL_STEPS) {
+    msg = 'AllGather complete! Every TPU has all 8 shards.';
+  } else {
+    msg = `After step ${currentStep}: each TPU has ${tpuShards[0].size} of 8 shards.`;
+  }
+
+  ctx.fillText(msg, CX, canvas.height - 12);
+}
+
+function easeInOut(t) {
+  return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+}
+
+// ── Main render ─────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  drawLinks();
+
+  for (let i = 0; i < N; i++) {
+    drawTPU(i);
+  }
+
+  drawPackets();
+  drawStepInfo();
+}
+
+// ── Animation loop ──────────────────────────────────────
+let lastTime = 0;
+
+function getAnimDuration() {
+  const speed = parseInt(document.getElementById('speed').value);
+  // Speed 1 = 2000ms, speed 5 = 600ms
+  return 2200 - speed * 350;
+}
+
+function animate(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const dt = timestamp - lastTime;
+  lastTime = timestamp;
+
+  if (animPhase === 'animating') {
+    const duration = getAnimDuration();
+    animProgress += dt / duration;
+    if (animProgress >= 1) {
+      animProgress = 1;
+      finishStep();
+    }
+  }
+
+  draw();
+  requestAnimationFrame(animate);
+}
+
+function startStep() {
+  if (currentStep >= TOTAL_STEPS) return;
+  currentStep++;
+  transfers = computeTransfers(currentStep);
+  animPhase = 'animating';
+  animProgress = 0;
+  updateUI();
+}
+
+function finishStep() {
+  applyTransfers(transfers);
+  transfers = [];
+  animPhase = 'idle';
+  updateUI();
+
+  if (isPlaying && currentStep < TOTAL_STEPS) {
+    setTimeout(() => {
+      if (isPlaying) startStep();
+    }, 400); // pause between steps
+  } else {
+    isPlaying = false;
+    updateUI();
+  }
+}
+
+// ── UI ──────────────────────────────────────────────────
+function updateUI() {
+  const stepDisp = document.getElementById('stepDisplay');
+  stepDisp.textContent = `Step ${currentStep} / ${TOTAL_STEPS}`;
+
+  const btnPlay = document.getElementById('btnPlay');
+  const btnStep = document.getElementById('btnStep');
+  const btnReset = document.getElementById('btnReset');
+
+  btnPlay.textContent = isPlaying ? 'Pause' : 'Play';
+  btnStep.disabled = animPhase === 'animating' || currentStep >= TOTAL_STEPS;
+  btnPlay.disabled = currentStep >= TOTAL_STEPS && !isPlaying;
+}
+
+document.getElementById('btnReset').addEventListener('click', () => {
+  resetState();
+});
+
+document.getElementById('btnStep').addEventListener('click', () => {
+  if (animPhase === 'idle' && currentStep < TOTAL_STEPS) {
+    isPlaying = false;
+    startStep();
+  }
+});
+
+document.getElementById('btnPlay').addEventListener('click', () => {
+  if (isPlaying) {
+    isPlaying = false;
+    updateUI();
+  } else if (currentStep >= TOTAL_STEPS) {
+    resetState();
+    isPlaying = true;
+    updateUI();
+    setTimeout(() => startStep(), 300);
+  } else {
+    isPlaying = true;
+    updateUI();
+    if (animPhase === 'idle') startStep();
+  }
+});
+
+// ── Legend ───────────────────────────────────────────────
+function buildLegend() {
+  const el = document.getElementById('legend');
+  for (let i = 0; i < N; i++) {
+    const item = document.createElement('div');
+    item.className = 'legend-item';
+    item.innerHTML = `<span class="legend-swatch" style="background:${SHARD_COLORS[i]}"></span>${SHARD_LABELS[i]}`;
+    el.appendChild(item);
+  }
+}
+
+// ── Init ────────────────────────────────────────────────
+buildLegend();
+resetState();
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
